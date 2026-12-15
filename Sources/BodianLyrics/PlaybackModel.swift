@@ -71,7 +71,9 @@ final class PlaybackModel: ObservableObject {
             } catch {
                 NSLog("%@", error.localizedDescription)
             }
-            updateLayout()
+            if oldValue.layoutKey != preferences.layoutKey {
+                updateLayout()
+            }
         }
     }
     @Published private(set) var playback = Playback(running: false, track: nil, id: "")

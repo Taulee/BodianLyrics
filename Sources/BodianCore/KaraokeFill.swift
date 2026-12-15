@@ -80,8 +80,7 @@ public enum KaraokeFill {
     /// 位置会出现两个不同颜色的 stop,渲染时其中一个被另一个抢占,边界上就会闪。
     /// 两个纯色快路径的常量分段:一行里任一时刻只有 ~1 个词的过渡带
     /// 真跟 [0,1] 相交,其余词全走这两条 —— 原来每次调用都重新分配一个内容恒定的 2 元素
-    /// 数组,三个 30Hz 展示面同开时每秒上千次纯浪费。静态常量还让调用方能按引用复用同一
-    /// 份实例(见 WordKaraokeGradient 的纯色渐变缓存)。
+    /// 数组,连续帧刷新时造成大量无效分配。静态常量还让调用方能复用纯色区间。
     public static let allUnsungStops: [Stop] = [
         Stop(location: 0, intensity: 0), Stop(location: 1, intensity: 0),
     ]

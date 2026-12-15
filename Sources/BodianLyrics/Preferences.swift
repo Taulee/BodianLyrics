@@ -69,6 +69,23 @@ struct Preferences: Codable, Equatable {
     var menuFontSize = Self.menuBarFontSize
     var menuPosition: MenuPosition?
 
+    struct LayoutKey: Equatable {
+        let splitLongLines: Bool
+        let mergeShortLines: Bool
+        let menuWidth: Double
+        let menuMaxCharacters: Int
+        let menuFontFamily: String
+        let menuFontWeight: WeightChoice
+        let menuFontSize: Double
+    }
+
+    var layoutKey: LayoutKey {
+        LayoutKey(splitLongLines: splitLongLines, mergeShortLines: mergeShortLines,
+                  menuWidth: menuWidth, menuMaxCharacters: menuMaxCharacters,
+                  menuFontFamily: menuFontFamily, menuFontWeight: menuFontWeight,
+                  menuFontSize: menuFontSize)
+    }
+
     var menuFont: NSFont {
         if menuFontSize == Self.menuBarFontSize, menuFontFamily.isEmpty, menuFontWeight == .regular {
             return NSFont.menuBarFont(ofSize: 0)

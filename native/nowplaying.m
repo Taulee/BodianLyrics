@@ -97,13 +97,20 @@ static void emit(id obj) {
 }
 
 void nowplaying_clients(void *my_perl, void *cv) {
+    static GetClientsFn getClients = NULL;
+    static GetInfoForClientFn getInfo = NULL;
+    static GetPlaybackStateForClientFn getState = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+        if (!h) return;
+        getClients = (GetClientsFn)dlsym(h, "MRMediaRemoteGetNowPlayingClients");
+        getInfo = (GetInfoForClientFn)dlsym(h, "MRMediaRemoteGetNowPlayingInfoForClient");
+        getState = (GetPlaybackStateForClientFn)dlsym(h, "MRMediaRemoteGetPlaybackStateForClient");
+    });
+
     @autoreleasepool {
         const char *want = "cn.wenyu.bodian.bodianPc";
-        void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
-        if (!h) { emit(nil); return; }
-        GetClientsFn getClients = (GetClientsFn)dlsym(h, "MRMediaRemoteGetNowPlayingClients");
-        GetInfoForClientFn getInfo = (GetInfoForClientFn)dlsym(h, "MRMediaRemoteGetNowPlayingInfoForClient");
-        GetPlaybackStateForClientFn getState = (GetPlaybackStateForClientFn)dlsym(h, "MRMediaRemoteGetPlaybackStateForClient");
         if (!getClients || !getInfo) { emit(nil); return; }
 
         dispatch_semaphore_t s = dispatch_semaphore_create(0);

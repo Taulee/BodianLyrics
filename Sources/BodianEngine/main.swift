@@ -12,10 +12,15 @@ final class Engine {
     private let cache: LyricCache
     private let media: MediaBridge
     private var observation: NSKeyValueObservation?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var timer: DispatchSourceTimer?
+    private var currentPollIntervalMs: Int?
+    private var displayAsleep = false
     private var pid: pid_t?
     private var previousTrack: Track?
     private var songID = ""
+    private var lastLibraryStamp: Date?
+    private var lastLibraryCheckedAt = Date.distantPast
     private var lastState: Playback?
     private var lastWriteAt = Date.distantPast
 
@@ -32,8 +37,35 @@ final class Engine {
                                                 attributes: [.posixPermissions: 0o700])
     }
 
+    deinit {
+        timer?.cancel()
+        let center = workspace.notificationCenter
+        for observer in workspaceObservers { center.removeObserver(observer) }
+    }
+
     func start() {
         cache.start()
+        let center = workspace.notificationCenter
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.displayAsleep = true
+                self.updatePollSchedule()
+            }
+        })
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.displayAsleep = false
+                guard self.pid != nil else { return }
+                self.updatePollSchedule()
+                self.poll()
+            }
+        })
         observation = workspace.observe(\.runningApplications, options: [.initial, .new]) { [weak self] workspace, _ in
             let pid = workspace.runningApplications.first { $0.bundleIdentifier == Self.playerBundle }?.processIdentifier
             self?.queue.async { [weak self] in self?.playerChanged(pid) }
@@ -44,13 +76,19 @@ final class Engine {
         guard next != pid || lastState == nil else { return }
         timer?.cancel()
         timer = nil
+        currentPollIntervalMs = nil
         pid = next
         previousTrack = nil
         songID = ""
+        lastLibraryStamp = nil
+        lastLibraryCheckedAt = .distantPast
         guard next != nil else {
+            media.stop()
+            cache.setActive(false)
             write(Playback(running: false, track: nil, id: ""))
             return
         }
+        cache.setActive(true)
         if followsPlayer() {
             DispatchQueue.main.async {
                 guard NSRunningApplication.runningApplications(withBundleIdentifier: Self.lyricsBundle).isEmpty else { return }
@@ -61,11 +99,45 @@ final class Engine {
                 }
             }
         }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(750))
-        timer.setEventHandler { [weak self] in self?.poll() }
-        self.timer = timer
-        timer.resume()
+        updatePollSchedule()
+        poll()
+    }
+
+    private func updatePollSchedule() {
+        guard pid != nil else {
+            timer?.cancel()
+            timer = nil
+            currentPollIntervalMs = nil
+            return
+        }
+        let intervalMs: Int
+        let leewayMs: Int
+        if displayAsleep {
+            intervalMs = 5_000
+            leewayMs = 500
+        } else if previousTrack?.playing == true {
+            intervalMs = 750
+            leewayMs = 100
+        } else {
+            intervalMs = 1_500
+            leewayMs = 250
+        }
+        guard currentPollIntervalMs != intervalMs || timer == nil else { return }
+        currentPollIntervalMs = intervalMs
+
+        if timer == nil {
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            source.setEventHandler { [weak self] in self?.poll() }
+            timer = source
+            source.schedule(deadline: .now() + .milliseconds(intervalMs),
+                            repeating: .milliseconds(intervalMs),
+                            leeway: .milliseconds(leewayMs))
+            source.resume()
+        } else {
+            timer?.schedule(deadline: .now() + .milliseconds(intervalMs),
+                            repeating: .milliseconds(intervalMs),
+                            leeway: .milliseconds(leewayMs))
+        }
     }
 
     private func followsPlayer() -> Bool {
@@ -87,10 +159,26 @@ final class Engine {
             NSLog("Now playing: %@", error.localizedDescription)
         }
         guard let track = current, !track.title.isEmpty else {
+            previousTrack = nil
+            songID = ""
             write(Playback(running: true, track: nil, id: ""))
+            updatePollSchedule()
             return
         }
-        if !track.matchesSong(previousTrack) || songID.isEmpty {
+        let songChanged = !track.matchesSong(previousTrack)
+        let now = Date()
+        let shouldLookupSongID: Bool
+        if songChanged {
+            shouldLookupSongID = true
+        } else if songID.isEmpty {
+            let stamp = library.modificationStamp()
+            shouldLookupSongID = stamp != lastLibraryStamp || now.timeIntervalSince(lastLibraryCheckedAt) >= 5
+        } else {
+            shouldLookupSongID = false
+        }
+        if shouldLookupSongID {
+            lastLibraryStamp = library.modificationStamp()
+            lastLibraryCheckedAt = now
             do {
                 songID = try library.songID(for: track)
             } catch {
@@ -100,6 +188,7 @@ final class Engine {
         }
         previousTrack = track
         write(Playback(running: true, track: track, id: songID))
+        updatePollSchedule()
     }
 
     private func write(_ state: Playback) {

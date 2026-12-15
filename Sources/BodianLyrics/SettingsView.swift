@@ -255,7 +255,7 @@ struct SettingsView: View {
     }
 
     private var menuPreview: some View {
-        MenuBarView(model: model, preview: true)
+        MenuBarPreview(model: model)
             .padding(6)
             .background(.quaternary, in: .rect(cornerRadius: 8))
             .accessibilityLabel(p.label("效果预览", "Preview"))

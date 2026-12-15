@@ -45,6 +45,14 @@ struct BodianLibrary {
         }
     }
 
+    func modificationStamp() -> Date? {
+        let wal = URL(fileURLWithPath: database.path + "-wal")
+        let dates = [database, wal].compactMap { url -> Date? in
+            try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        return dates.max()
+    }
+
     private func databaseError(_ db: OpaquePointer?) -> NSError {
         NSError(domain: "SQLite", code: Int(sqlite3_errcode(db)),
                 userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])

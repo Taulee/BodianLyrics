@@ -15,10 +15,6 @@ struct BodianLyricsApp {
     }
 }
 
-private final class StatusHost: NSHostingView<MenuBarView> {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
 @MainActor
 private final class DirectoryWatcher {
     private let directory: URL
@@ -65,6 +61,7 @@ private final class DirectoryWatcher {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let model = PlaybackModel()
     private var status: NSStatusItem!
+    private var lyricView: StatusBarLyricView?
     private var settings: NSWindow?
     private var subscriptions = Set<AnyCancellable>()
     private var playbackWatcher: DirectoryWatcher?
@@ -79,16 +76,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menuNeedsUpdate(menu)
         status.menu = menu
         if let button = status.button {
-            let host = StatusHost(rootView: MenuBarView(model: model, onWidthChange: { [weak self] width in
-                guard let self, status.length != width else { return }
-                status.length = width
-            }))
-            host.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(host)
-            NSLayoutConstraint.activate([
-                host.centerXAnchor.constraint(equalTo: button.centerXAnchor),
-                host.centerYAnchor.constraint(equalTo: button.centerYAnchor)
-            ])
+            let view = StatusBarLyricView(model: model, onWidthChange: { [weak self] width in
+                guard let self else { return }
+                if status.length != width { status.length = width }
+                if let button = status.button, lyricView?.frame != button.bounds {
+                    lyricView?.frame = button.bounds
+                }
+            })
+            view.frame = button.bounds
+            view.autoresizingMask = [.width, .height]
+            button.addSubview(view)
+            lyricView = view
         }
 
         model.$preferences.map(\.language).removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -135,6 +133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === settings {
+            settings = nil
+        }
         updateQuitState()
     }
 
