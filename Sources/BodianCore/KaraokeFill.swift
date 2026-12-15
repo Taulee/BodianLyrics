@@ -35,7 +35,9 @@ public enum KaraokeFill {
         guard let nextLineStartMs, let last = words.last else { return words }
         let rawDuration = max(last.durationMs, minWordDurationMs)
         let room = nextLineStartMs - lineTailLeadMs - last.startMs
-        let clamped = max(min(rawDuration, room), minTailFillMs)
+        // 末字需在换行的 lineTailLeadMs 前连同右侧过渡带一并填满，避免超长尾字留下一截未扫完。
+        let maxDuration = Int(Double(room) / (1.0 + wordEdgeSoftenBand))
+        let clamped = max(min(rawDuration, maxDuration), minTailFillMs)
         guard clamped < rawDuration else { return words }
         var out = words
         out[out.count - 1] = SyncedLyricWord(text: last.text, startMs: last.startMs,

@@ -7,7 +7,6 @@ struct SettingsView: View {
     @ObservedObject var model: PlaybackModel
     @State private var registrationError = ""
     @State private var showsRegistrationError = false
-    @State private var isRestartingBackground = false
 
     private var p: Preferences { model.preferences }
     private var b: Binding<Preferences> { $model.preferences }
@@ -30,13 +29,13 @@ struct SettingsView: View {
     private var general: some View {
         Form {
             Section(p.label("歌词后台", "Lyrics service")) {
-                if isRestartingBackground || model.backgroundStatus == .enabled {
-                    Button(isRestartingBackground
+                if model.isUpdatingBackground || model.backgroundStatus == .enabled {
+                    Button(model.isUpdatingBackground
                            ? p.label("正在重启歌词后台…", "Restarting Lyrics Service…")
                            : p.label("重启歌词后台", "Restart Lyrics Service")) {
                         restartBackground()
                     }
-                    .disabled(isRestartingBackground)
+                    .disabled(model.isUpdatingBackground)
                 } else if model.backgroundStatus == .requiresApproval {
                     Text(p.label("请在系统设置中允许波点歌词在后台运行。",
                                  "Allow Bodian Lyrics to run in the background in System Settings."))
@@ -106,9 +105,7 @@ struct SettingsView: View {
     }
 
     private func restartBackground() {
-        isRestartingBackground = true
         Task {
-            defer { isRestartingBackground = false }
             do {
                 try await model.restartBackgroundService()
             } catch {

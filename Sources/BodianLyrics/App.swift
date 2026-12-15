@@ -76,13 +76,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menuNeedsUpdate(menu)
         status.menu = menu
         if let button = status.button {
-            let view = StatusBarLyricView(model: model, onWidthChange: { [weak self] width in
-                guard let self else { return }
-                if status.length != width { status.length = width }
-                if let button = status.button, lyricView?.frame != button.bounds {
-                    lyricView?.frame = button.bounds
+            let view = StatusBarLyricView(
+                model: model,
+                onWidthChange: { [weak self] width in
+                    guard let self else { return }
+                    if status.length != width { status.length = width }
+                    if let button = status.button, lyricView?.frame != button.bounds {
+                        lyricView?.frame = button.bounds
+                    }
+                },
+                onAccessibilityChange: { [weak self] value in
+                    self?.status.button?.setAccessibilityValue(value)
                 }
-            })
+            )
             view.frame = button.bounds
             view.autoresizingMask = [.width, .height]
             button.addSubview(view)
@@ -104,16 +110,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             NSApp.presentError(error)
         }
         reloadPlayback()
-        do {
-            try model.updateBackgroundRegistration()
-        } catch {
-            if model.backgroundStatus != .requiresApproval {
-                showSettings()
-                NSApp.presentError(error)
-                return
+        model.refreshBackgroundStatus()
+        if model.backgroundStatus != .enabled {
+            showSettings()
+        } else {
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await model.updateBackgroundRegistration()
+                } catch {
+                    if model.backgroundStatus != .requiresApproval {
+                        showSettings()
+                        NSApp.presentError(error)
+                        return
+                    }
+                }
+                if model.backgroundStatus != .enabled { showSettings() }
             }
         }
-        if model.backgroundStatus != .enabled { showSettings() }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

@@ -1,6 +1,7 @@
 import AppKit
 import BodianCore
 import Combine
+import Darwin
 import Security
 import ServiceManagement
 
@@ -62,6 +63,7 @@ final class PlaybackModel: ObservableObject {
 
     private let backgroundService = SMAppService.agent(plistName: "me.taulee.bodianlyrics.engine.plist")
     @Published private(set) var backgroundStatus: SMAppService.Status = .notRegistered
+    @Published private(set) var isUpdatingBackground = false
 
     @Published var preferences: Preferences {
         didSet {
@@ -136,43 +138,126 @@ final class PlaybackModel: ObservableObject {
         if status != backgroundStatus { backgroundStatus = status }
     }
 
+    private var engineURL: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bodian-lyrics-engine")
+    }
+
     func enableBackgroundService() throws {
-        try registerBackgroundService(signature: engineSignature(), replacing: false)
+        defer { refreshBackgroundStatus() }
+        try saveFollowLaunch()
+        let signature = try engineSignature()
+        try backgroundService.register()
+        if backgroundService.status == .enabled {
+            UserDefaults.standard.set(signature, forKey: Self.registeredEngineSignatureKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.registeredEngineSignatureKey)
+        }
     }
 
     func restartBackgroundService() async throws {
         refreshBackgroundStatus()
-        guard backgroundStatus == .enabled else { return }
-        let signature = try engineSignature()
-        try saveFollowLaunch()
-        defer { refreshBackgroundStatus() }
-        try await backgroundService.unregister()
-        try registerBackgroundService(signature: signature)
+        guard backgroundStatus == .enabled, !isUpdatingBackground else { return }
+        try await reregisterBackgroundService(signature: try engineSignature())
     }
 
-    func updateBackgroundRegistration() throws {
+    func updateBackgroundRegistration() async throws {
+        refreshBackgroundStatus()
+        guard backgroundStatus == .enabled, !isUpdatingBackground else { return }
+        let signature = try engineSignature()
+        if signature == UserDefaults.standard.data(forKey: Self.registeredEngineSignatureKey) {
+            if await waitForEngineRunning(timeoutSeconds: 1.5) { return }
+            refreshBackgroundStatus()
+            guard backgroundStatus == .enabled else { return }
+        }
+        // 临时签名换版或 launchd LWCR 状态卡死时，异步反注册后再重新登记并确认进程拉起。
+        try await reregisterBackgroundService(signature: signature)
+    }
+
+    private func reregisterBackgroundService(signature: Data) async throws {
+        guard !isUpdatingBackground else { return }
+        isUpdatingBackground = true
+        defer {
+            isUpdatingBackground = false
+            refreshBackgroundStatus()
+        }
+
+        try saveFollowLaunch()
+        try await backgroundService.unregister()
+        try backgroundService.register()
+
+        if await waitForEngineRunning(timeoutSeconds: 2.0) {
+            UserDefaults.standard.set(signature, forKey: Self.registeredEngineSignatureKey)
+            return
+        }
+
         refreshBackgroundStatus()
         guard backgroundStatus == .enabled else { return }
-        let signature = try engineSignature()
-        guard signature != UserDefaults.standard.data(forKey: Self.registeredEngineSignatureKey) else { return }
-        // 临时签名的后台换版后，系统原先登记的签名会阻止新版启动。
-        try registerBackgroundService(signature: signature, replacing: true)
-    }
 
-    private func registerBackgroundService(signature: Data, replacing: Bool) throws {
-        defer { refreshBackgroundStatus() }
-        try saveFollowLaunch()
-        if replacing { try backgroundService.unregister() }
-        try registerBackgroundService(signature: signature)
-    }
+        // 等待 launchd/BTM 完成 10 秒周期的 LWCR 修复并尝试拉起。
+        if await waitForEngineRunning(timeoutSeconds: 10.0) {
+            UserDefaults.standard.set(signature, forKey: Self.registeredEngineSignatureKey)
+            return
+        }
 
-    private func registerBackgroundService(signature: Data) throws {
+        refreshBackgroundStatus()
+        guard backgroundStatus == .enabled else { return }
+
+        // 若 launchd 仍卡在已失效的旧 BTM UUID，再执行一次完整反注册与重新登记以绑定新条目。
+        try await backgroundService.unregister()
         try backgroundService.register()
-        UserDefaults.standard.set(signature, forKey: Self.registeredEngineSignatureKey)
+        if await waitForEngineRunning(timeoutSeconds: 2.0) {
+            UserDefaults.standard.set(signature, forKey: Self.registeredEngineSignatureKey)
+            return
+        }
+
+        UserDefaults.standard.removeObject(forKey: Self.registeredEngineSignatureKey)
+        refreshBackgroundStatus()
+        guard backgroundStatus == .enabled else { return }
+        let message = preferences.label(
+            "歌词后台启动超时，请在系统设置 -> 登录项中检查并重新开启“波点歌词”。",
+            "The lyrics background service timed out while starting. Check Login Items in System Settings."
+        )
+        throw NSError(domain: "me.taulee.bodianlyrics", code: Int(EX_CONFIG),
+                      userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func waitForEngineRunning(timeoutSeconds: Double) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(timeoutSeconds)
+        while true {
+            if isEngineRunning() { return true }
+            if clock.now >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    private func isEngineRunning() -> Bool {
+        let targetPath = engineURL.resolvingSymlinksInPath().path
+        let uid = getuid()
+        let estimatedBytes = Darwin.proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
+        guard estimatedBytes > 0 else { return false }
+
+        let capacity = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 32
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytesReturned = pids.withUnsafeMutableBytes { raw in
+            Darwin.proc_listpids(UInt32(PROC_UID_ONLY), uid, raw.baseAddress, Int32(raw.count))
+        }
+        guard bytesReturned > 0 else { return false }
+
+        let count = Int(bytesReturned) / MemoryLayout<pid_t>.stride
+        let pathCapacity = 4 * Int(MAXPATHLEN)
+        var pathBuffer = [CChar](repeating: 0, count: pathCapacity)
+        for pid in pids.prefix(count) where pid > 0 {
+            let length = Darwin.proc_pidpath(pid, &pathBuffer, UInt32(pathCapacity))
+            if length > 0, String(cString: pathBuffer) == targetPath {
+                return true
+            }
+        }
+        return false
     }
 
     private func engineSignature() throws -> Data {
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/bodian-lyrics-engine")
+        let url = engineURL
         var code: SecStaticCode?
         let codeStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &code)
         guard codeStatus == errSecSuccess, let code else {

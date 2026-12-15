@@ -24,7 +24,7 @@ struct MenuText: Equatable {
     }
 }
 
-private struct PreparedLine {
+private final class PreparedLine {
     struct WordSpan {
         let leadingX: CGFloat
         let trailingX: CGFloat
@@ -32,6 +32,8 @@ private struct PreparedLine {
         let maxX: CGFloat
         let word: SyncedLyricWord
     }
+
+    static let maskPadding: CGFloat = 4
 
     let content: MenuText
     let font: NSFont
@@ -42,6 +44,10 @@ private struct PreparedLine {
     let wordSpans: [WordSpan]
     let lineMinX: CGFloat
     let lineMaxX: CGFloat
+
+    private var cachedMask: CGImage?
+    private var cachedMaskScale: CGFloat = 0
+    private var cachedMaskLogicalSize: CGSize = .zero
 
     init(_ content: MenuText, font: NSFont) {
         self.content = content
@@ -79,6 +85,41 @@ private struct PreparedLine {
         self.lineMinX = spans.map(\.minX).min() ?? 0
         self.lineMaxX = spans.map(\.maxX).max() ?? 0
     }
+
+    func glyphMask(for scale: CGFloat) -> (image: CGImage, logicalSize: CGSize)? {
+        guard !content.text.isEmpty, typographicWidth > 0 else { return nil }
+        if let cachedMask, cachedMaskScale == scale {
+            return (cachedMask, cachedMaskLogicalSize)
+        }
+
+        let widthPt = max(1, ceil(typographicWidth) + 2 * Self.maskPadding)
+        let heightPt = max(1, ceil(ascent + descent) + 2 * Self.maskPadding)
+        let pixelWidth = max(1, Int((widthPt * scale).rounded(.up)))
+        let pixelHeight = max(1, Int((heightPt * scale).rounded(.up)))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+        ) else { return nil }
+
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.textMatrix = CGAffineTransform.identity
+        ctx.textPosition = CGPoint(x: Self.maskPadding, y: Self.maskPadding + descent)
+        CTLineDraw(ctLine, ctx)
+
+        guard let image = ctx.makeImage() else { return nil }
+        let logicalSize = CGSize(width: widthPt, height: heightPt)
+        cachedMask = image
+        cachedMaskScale = scale
+        cachedMaskLogicalSize = logicalSize
+        return (image, logicalSize)
+    }
 }
 
 @MainActor
@@ -86,6 +127,7 @@ final class StatusBarLyricView: NSView {
     private static let dimOpacity: CGFloat = 0.35
     private static let transitionDuration: TimeInterval = 0.32
     private static let marqueeFadeWidth: CGFloat = 12
+    private static let replicantSyncInterval: TimeInterval = 0.2
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     private struct LineID: Equatable {
@@ -98,6 +140,25 @@ final class StatusBarLyricView: NSView {
         let positionMs: Int?
         let age: Double
         let cycle: MarqueeCycle?
+    }
+
+    private struct StructuralKey: Equatable {
+        let showsTrack: Bool
+        let isSongText: Bool
+        let lineID: LineID?
+        let text: String?
+        let statusWidth: CGFloat
+        let contentWidth: CGFloat
+        let alignment: AlignmentChoice
+        let karaoke: Bool
+        let posX: Int
+        let posY: Int
+        let textColor: String
+        let fillColor: String
+        let fontFamily: String
+        let fontWeight: WeightChoice
+        let fontSize: Double
+        let isTransitioning: Bool
     }
 
     private struct RenderSnapshot: Equatable {
@@ -125,6 +186,7 @@ final class StatusBarLyricView: NSView {
     private let model: PlaybackModel
     private let preview: Bool
     private let onWidthChange: (CGFloat) -> Void
+    private let onAccessibilityChange: (String?) -> Void
     private let previewStart = Date()
 
     private var subscriptions = Set<AnyCancellable>()
@@ -141,6 +203,8 @@ final class StatusBarLyricView: NSView {
     private var previewLayoutKey: Preferences.LayoutKey?
     private var previewLayout: LyricLayout?
     private var lastReportedWidth: CGFloat = -1
+    private var lastAccessibilityValue: String?
+    private var hasReportedAccessibility = false
 
     private var currentPrepared: PreparedLine?
     private var previousLineID: LineID?
@@ -153,15 +217,38 @@ final class StatusBarLyricView: NSView {
     private var transitionStart: Date?
     private var outgoing: OutgoingLine?
     private var latestState: EvaluatedState?
-    private var lastDrawnSnapshot: RenderSnapshot?
     private var refreshScheduled = false
+
+    private var frameContext: CGContext?
+    private var frameContextPixelWidth = 0
+    private var frameContextPixelHeight = 0
+    private var frameContextScale: CGFloat = 0
+
+    private var cachedLightImage: CGImage?
+    private var cachedDarkImage: CGImage?
+    private var lastRenderedSnapshot: RenderSnapshot?
+    private var lastRenderedSize: CGSize = .zero
+    private var lastRenderedScale: CGFloat = 0
+    private var lastRenderedKey: StructuralKey?
+    private var lastReplicantSyncAt = Date.distantPast
     private(set) var drawCount = 0
 
-    init(model: PlaybackModel, preview: Bool = false, onWidthChange: @escaping (CGFloat) -> Void = { _ in }) {
+    init(
+        model: PlaybackModel,
+        preview: Bool = false,
+        onWidthChange: @escaping (CGFloat) -> Void = { _ in },
+        onAccessibilityChange: @escaping (String?) -> Void = { _ in }
+    ) {
         self.model = model
         self.preview = preview
         self.onWidthChange = onWidthChange
+        self.onAccessibilityChange = onAccessibilityChange
         super.init(frame: .zero)
+
+        // 纯 layer-hosted 位图更新，避免 AppKit 在多屏 replicant 同步期间反复触发 draw(_:) 软光栅重绘。
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.contentsGravity = .resize
 
         let coalesce = { [weak self] (_: Any) in
             guard let self, !self.refreshScheduled else { return }
@@ -254,43 +341,71 @@ final class StatusBarLyricView: NSView {
         return NSSize(width: width, height: NSStatusBar.system.thickness)
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard newSize.width > 0, newSize.height > 0, let state = latestState else { return }
+        let scale = currentRenderScale()
+        if newSize != lastRenderedSize || scale != lastRenderedScale || state.snapshot != lastRenderedSnapshot {
+            updateRenderedLayer(with: state, at: Date(), syncReplicantsNow: true)
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        guard bounds.width > 0, bounds.height > 0, let state = latestState else { return }
+        let scale = currentRenderScale()
+        if scale != lastRenderedScale || bounds.size != lastRenderedSize {
+            updateRenderedLayer(with: state, at: Date(), syncReplicantsNow: true)
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        guard let state = latestState, bounds.width > 0, bounds.height > 0 else { return }
+        let p = state.preferences
+        let usesDynamicAppearance = !state.showsTrack || state.isSongText
+            || (nsColor(hex: p.menuFillColor) == nil && nsColor(hex: p.menuTextColor) == nil)
+        guard usesDynamicAppearance else { return }
+        let scale = currentRenderScale()
+        if let image = imageForCurrentAppearance(state: state, size: bounds.size, scale: scale) {
+            assignLayerContents(image, scale: scale)
+        }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard preview else { return }
+        if preview {
+            let center = NotificationCenter.default
+            for observer in windowObservers { center.removeObserver(observer) }
+            windowObservers.removeAll()
 
-        let center = NotificationCenter.default
-        for observer in windowObservers { center.removeObserver(observer) }
-        windowObservers.removeAll()
-
-        if let window {
-            isPreviewVisible = window.isVisible && window.occlusionState.contains(.visible)
-            windowObservers.append(center.addObserver(
-                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
-            ) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.isPreviewVisible = window?.isVisible == true
-                        && window?.occlusionState.contains(.visible) == true
-                    self.refreshFromModel()
-                }
-            })
-            windowObservers.append(center.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.isPreviewVisible = false
-                    self?.cancelTimer()
-                }
-            })
-        } else {
-            isPreviewVisible = false
+            if let window {
+                isPreviewVisible = window.isVisible && window.occlusionState.contains(.visible)
+                windowObservers.append(center.addObserver(
+                    forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+                ) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.isPreviewVisible = window?.isVisible == true
+                            && window?.occlusionState.contains(.visible) == true
+                        self.refreshFromModel()
+                    }
+                })
+                windowObservers.append(center.addObserver(
+                    forName: NSWindow.willCloseNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isPreviewVisible = false
+                        self?.cancelTimer()
+                    }
+                })
+            } else {
+                isPreviewVisible = false
+            }
+            refreshFromModel()
+        } else if window != nil, let state = latestState, bounds.width > 0, bounds.height > 0 {
+            updateRenderedLayer(with: state, at: Date(), syncReplicantsNow: true)
         }
-        refreshFromModel()
     }
 
     func refreshFromModel() {
@@ -298,21 +413,92 @@ final class StatusBarLyricView: NSView {
             cancelTimer()
             return
         }
-        let state = evaluate(at: Date())
+        let now = Date()
+        let scale = currentRenderScale()
+        let state = evaluate(at: now, scale: scale)
         latestState = state
         if state.statusWidth != lastReportedWidth {
             lastReportedWidth = state.statusWidth
             invalidateIntrinsicContentSize()
             onWidthChange(state.statusWidth)
         }
-        if !isPaused, state.snapshot != lastDrawnSnapshot {
-            needsDisplay = true
+        if !preview, !hasReportedAccessibility || state.accessibilityText != lastAccessibilityValue {
+            hasReportedAccessibility = true
+            lastAccessibilityValue = state.accessibilityText
+            onAccessibilityChange(state.accessibilityText)
+        }
+        if !isPaused, bounds.width > 0, bounds.height > 0,
+           state.snapshot != lastRenderedSnapshot || bounds.size != lastRenderedSize || scale != lastRenderedScale {
+            updateRenderedLayer(with: state, at: now, syncReplicantsNow: false)
         }
         if isPaused {
             cancelTimer()
         } else {
             reschedule(delay: state.nextDelay)
         }
+    }
+
+    private func currentRenderScale() -> CGFloat {
+        if preview {
+            return max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        }
+        let screenMax = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+        return max(1, max(window?.backingScaleFactor ?? 1, screenMax))
+    }
+
+    private func updateRenderedLayer(with state: EvaluatedState, at now: Date, syncReplicantsNow: Bool) {
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let scale = currentRenderScale()
+
+        if state.snapshot != lastRenderedSnapshot || size != lastRenderedSize || scale != lastRenderedScale {
+            cachedLightImage = nil
+            cachedDarkImage = nil
+            lastRenderedSnapshot = state.snapshot
+            lastRenderedSize = size
+            lastRenderedScale = scale
+        }
+
+        if let image = imageForCurrentAppearance(state: state, size: size, scale: scale) {
+            assignLayerContents(image, scale: scale)
+        }
+
+        if !preview {
+            let structuralChanged = state.structuralKey != lastRenderedKey
+                || syncReplicantsNow
+                || lastReplicantSyncAt == .distantPast
+            if structuralChanged || now.timeIntervalSince(lastReplicantSyncAt) >= Self.replicantSyncInterval {
+                lastRenderedKey = state.structuralKey
+                lastReplicantSyncAt = now
+                // 通知 AppKit 刷新副屏 replicant，在主帧间按 5 Hz 节流或结构变化时立即同步。
+                needsDisplay = true
+            }
+        }
+    }
+
+    private func assignLayerContents(_ image: CGImage, scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contentsScale = scale
+        layer?.contentsGravity = .resize
+        layer?.contents = image
+        CATransaction.commit()
+    }
+
+    private func imageForCurrentAppearance(state: EvaluatedState, size: CGSize, scale: CGFloat) -> CGImage? {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isDark, let cachedDarkImage { return cachedDarkImage }
+        if !isDark, let cachedLightImage { return cachedLightImage }
+
+        guard let image = renderImage(for: state, appearance: effectiveAppearance, size: size, scale: scale) else {
+            return nil
+        }
+        if isDark {
+            cachedDarkImage = image
+        } else {
+            cachedLightImage = image
+        }
+        return image
     }
 
     private var isPaused: Bool {
@@ -352,6 +538,7 @@ final class StatusBarLyricView: NSView {
         let preferences: Preferences
         let showsTrack: Bool
         let isSongText: Bool
+        let accessibilityText: String?
         let contentWidth: CGFloat
         let statusWidth: CGFloat
         let position: MenuPosition
@@ -362,11 +549,12 @@ final class StatusBarLyricView: NSView {
         let fade: CGFloat
         let outgoing: OutgoingLine?
         let transitionProgress: CGFloat?
+        let structuralKey: StructuralKey
         let snapshot: RenderSnapshot
         let nextDelay: TimeInterval?
     }
 
-    private func evaluate(at now: Date) -> EvaluatedState {
+    private func evaluate(at now: Date, scale: CGFloat) -> EvaluatedState {
         let p = model.preferences
         let font = p.menuFont
         let track = model.playback.track
@@ -392,15 +580,23 @@ final class StatusBarLyricView: NSView {
         let position = showsTrack ? p.menuPosition ?? MenuPosition() : MenuPosition()
         let padding = 2 * MenuPosition.horizontalLimit + 6
         let statusWidth = showsTrack ? max(24, ceil(contentWidth) + CGFloat(padding)) : 28
+        let effectiveKaraoke = hasDistinctKaraokeColors(p)
 
         if !showsTrack {
             resetLineTracking()
+            let structural = makeStructuralKey(
+                showsTrack: false, isSongText: false, lineID: nil, text: nil,
+                statusWidth: statusWidth, contentWidth: contentWidth, karaoke: effectiveKaraoke,
+                position: position, preferences: p, isTransitioning: false
+            )
             let snapshot = makeSnapshot(content: .waveform, statusWidth: statusWidth,
                                         contentWidth: contentWidth, position: position, preferences: p)
             return EvaluatedState(preferences: p, showsTrack: false, isSongText: false,
-                                  contentWidth: contentWidth, statusWidth: statusWidth, position: position,
-                                  prepared: nil, positionMs: nil, cycle: nil, offset: 0, fade: 0,
-                                  outgoing: nil, transitionProgress: nil, snapshot: snapshot, nextDelay: nil)
+                                  accessibilityText: nil, contentWidth: contentWidth,
+                                  statusWidth: statusWidth, position: position, prepared: nil,
+                                  positionMs: nil, cycle: nil, offset: 0, fade: 0, outgoing: nil,
+                                  transitionProgress: nil, structuralKey: structural,
+                                  snapshot: snapshot, nextDelay: nil)
         }
 
         if let songText {
@@ -415,15 +611,23 @@ final class StatusBarLyricView: NSView {
             )
             let isPlaying = preview || track?.playing == true
             let nextDelay = LyricRefreshSchedule.marqueeNextDelay(cycle: cycle, age: age, isPlaying: isPlaying)
+            let accessibility = songText.text.isEmpty ? nil : songText.text
+            let structural = makeStructuralKey(
+                showsTrack: true, isSongText: true, lineID: nil, text: songText.text,
+                statusWidth: statusWidth, contentWidth: contentWidth, karaoke: effectiveKaraoke,
+                position: position, preferences: p, isTransitioning: false
+            )
             let snapshot = makeSnapshot(
                 content: .song(text: songText.text, marqueeQ: Int((offset * 4).rounded()),
                                fadeQ: Int((fade * 4).rounded())),
                 statusWidth: statusWidth, contentWidth: contentWidth, position: position, preferences: p
             )
             return EvaluatedState(preferences: p, showsTrack: true, isSongText: true,
-                                  contentWidth: contentWidth, statusWidth: statusWidth, position: position,
-                                  prepared: prepared, positionMs: 0, cycle: cycle, offset: offset, fade: fade,
-                                  outgoing: nil, transitionProgress: nil, snapshot: snapshot, nextDelay: nextDelay)
+                                  accessibilityText: accessibility, contentWidth: contentWidth,
+                                  statusWidth: statusWidth, position: position, prepared: prepared,
+                                  positionMs: 0, cycle: cycle, offset: offset, fade: fade,
+                                  outgoing: nil, transitionProgress: nil, structuralKey: structural,
+                                  snapshot: snapshot, nextDelay: nextDelay)
         }
 
         let songID = preview ? "" : model.playback.id
@@ -435,11 +639,17 @@ final class StatusBarLyricView: NSView {
             posMs = Int(max(0, now.timeIntervalSince(previewStart)) * 1000) % 10_000
             rate = 1.0
         } else {
-            posMs = (clock?.position(at: now) ?? 0) + lyricOffset
+            let rawClockPos = clock?.position(at: now) ?? 0
+            posMs = rawClockPos + lyricOffset
             let baseRate = (track?.playing == true && (track?.timestamp ?? 0) > 0) ? max(0, track?.playbackRate ?? 0) : 0
             if baseRate > 0, let clock {
-                let futurePos = clock.position(at: now.addingTimeInterval(0.5)) + lyricOffset
-                rate = max(baseRate, Double(futurePos - posMs) / 500.0)
+                let futureRawPos = clock.position(at: now.addingTimeInterval(0.5))
+                if let duration = track?.duration, duration > 0,
+                   rawClockPos >= Int(duration * 1000), futureRawPos == rawClockPos {
+                    rate = 0
+                } else {
+                    rate = max(baseRate, Double(futureRawPos - rawClockPos) / 500.0)
+                }
             } else {
                 rate = baseRate
             }
@@ -501,8 +711,13 @@ final class StatusBarLyricView: NSView {
             }
             let nextDelay = LyricRefreshSchedule.nextDelay(
                 positionMs: posMs, playbackRate: rate, activeLineStartMs: nil, activeLineEndMs: nil,
-                nextLineStartMs: nextStartMs, words: [], karaokeEnabled: p.menuKaraoke,
+                nextLineStartMs: nextStartMs, words: [], karaokeEnabled: effectiveKaraoke,
                 marqueeCycle: nil, marqueeAge: 0, isTransitioning: isTransitioning
+            )
+            let structural = makeStructuralKey(
+                showsTrack: true, isSongText: false, lineID: nil, text: nil,
+                statusWidth: statusWidth, contentWidth: contentWidth, karaoke: effectiveKaraoke,
+                position: position, preferences: p, isTransitioning: isTransitioning
             )
             let snapshot = makeSnapshot(
                 content: .blank(
@@ -512,9 +727,10 @@ final class StatusBarLyricView: NSView {
                 statusWidth: statusWidth, contentWidth: contentWidth, position: position, preferences: p
             )
             return EvaluatedState(preferences: p, showsTrack: true, isSongText: false,
-                                  contentWidth: contentWidth, statusWidth: statusWidth, position: position,
-                                  prepared: nil, positionMs: nil, cycle: nil, offset: 0, fade: 0,
-                                  outgoing: outgoing, transitionProgress: transitionProgress,
+                                  accessibilityText: nil, contentWidth: contentWidth,
+                                  statusWidth: statusWidth, position: position, prepared: nil,
+                                  positionMs: nil, cycle: nil, offset: 0, fade: 0, outgoing: outgoing,
+                                  transitionProgress: transitionProgress, structuralKey: structural,
                                   snapshot: snapshot, nextDelay: nextDelay)
         }
 
@@ -527,7 +743,7 @@ final class StatusBarLyricView: NSView {
             configured: Self.marqueeFadeWidth, contentWidth: line.text.width,
             containerWidth: contentWidth, offset: offset
         )
-        let positionForKaraoke = p.menuKaraoke ? posMs : nil
+        let positionForKaraoke = effectiveKaraoke ? posMs : nil
 
         previousLineContent = line.text
         previousLineFont = font
@@ -546,23 +762,30 @@ final class StatusBarLyricView: NSView {
             positionMs: posMs, playbackRate: rate,
             activeLineStartMs: line.startMs, activeLineEndMs: line.endMs,
             nextLineStartMs: nextLineStartMs, words: line.text.words,
-            karaokeEnabled: p.menuKaraoke, marqueeCycle: cycle, marqueeAge: age,
+            karaokeEnabled: effectiveKaraoke, marqueeCycle: cycle, marqueeAge: age,
             isTransitioning: isTransitioning
         )
 
         let buckets: [Int16]
-        if let positionForKaraoke, !line.text.words.isEmpty {
+        if let positionForKaraoke, !prepared.wordSpans.isEmpty {
             let edge = KaraokeFill.wordEdgeSoftenBand
-            buckets = line.text.words.map { word in
-                let f = KaraokeFill.fillFraction(for: word, atMs: positionForKaraoke)
+            buckets = prepared.wordSpans.map { span in
+                let f = KaraokeFill.fillFraction(for: span.word, atMs: positionForKaraoke)
+                let steps = max(1, min(64, Int(((span.maxX - span.minX) * scale).rounded(.up) + 1) / 2))
                 if f + edge <= 0 { return -1 }
-                if f - edge >= 1 { return 256 }
-                return Int16((f * 256).rounded())
+                if f - edge >= 1 { return Int16(steps + 1) }
+                return Int16((f * Double(steps)).rounded())
             }
         } else {
             buckets = []
         }
 
+        let accessibility = line.text.text.isEmpty ? nil : line.text.text
+        let structural = makeStructuralKey(
+            showsTrack: true, isSongText: false, lineID: lineID, text: line.text.text,
+            statusWidth: statusWidth, contentWidth: contentWidth, karaoke: effectiveKaraoke,
+            position: position, preferences: p, isTransitioning: isTransitioning
+        )
         let snapshot = makeSnapshot(
             content: .lyric(
                 lineID: lineID,
@@ -577,10 +800,22 @@ final class StatusBarLyricView: NSView {
         )
 
         return EvaluatedState(preferences: p, showsTrack: true, isSongText: false,
-                              contentWidth: contentWidth, statusWidth: statusWidth, position: position,
-                              prepared: prepared, positionMs: positionForKaraoke, cycle: cycle,
-                              offset: offset, fade: fade, outgoing: outgoing,
-                              transitionProgress: transitionProgress, snapshot: snapshot, nextDelay: nextDelay)
+                              accessibilityText: accessibility, contentWidth: contentWidth,
+                              statusWidth: statusWidth, position: position, prepared: prepared,
+                              positionMs: positionForKaraoke, cycle: cycle, offset: offset,
+                              fade: fade, outgoing: outgoing, transitionProgress: transitionProgress,
+                              structuralKey: structural, snapshot: snapshot, nextDelay: nextDelay)
+    }
+
+    private func hasDistinctKaraokeColors(_ p: Preferences) -> Bool {
+        guard p.menuKaraoke else { return false }
+        let fill = nsColor(hex: p.menuFillColor)
+        let unsung = nsColor(hex: p.menuTextColor)
+        if fill == nil, unsung != nil { return false }
+        if let fillRGB = fill?.usingColorSpace(.sRGB), let unsungRGB = unsung?.usingColorSpace(.sRGB) {
+            return fillRGB != unsungRGB
+        }
+        return true
     }
 
     private func resetLineTracking() {
@@ -609,6 +844,38 @@ final class StatusBarLyricView: NSView {
         return min(cycle.distance, max(0, elapsed - cycle.startHold) * MarqueeMath.pointsPerSecond)
     }
 
+    private func makeStructuralKey(
+        showsTrack: Bool,
+        isSongText: Bool,
+        lineID: LineID?,
+        text: String?,
+        statusWidth: CGFloat,
+        contentWidth: CGFloat,
+        karaoke: Bool,
+        position: MenuPosition,
+        preferences p: Preferences,
+        isTransitioning: Bool
+    ) -> StructuralKey {
+        StructuralKey(
+            showsTrack: showsTrack,
+            isSongText: isSongText,
+            lineID: lineID,
+            text: text,
+            statusWidth: statusWidth,
+            contentWidth: contentWidth,
+            alignment: p.menuAlignment,
+            karaoke: karaoke,
+            posX: position.x,
+            posY: position.y,
+            textColor: p.menuTextColor,
+            fillColor: p.menuFillColor,
+            fontFamily: p.menuFontFamily,
+            fontWeight: p.menuFontWeight,
+            fontSize: p.menuFontSize,
+            isTransitioning: isTransitioning
+        )
+    }
+
     private func makeSnapshot(content: RenderSnapshot.Content, statusWidth: CGFloat,
                               contentWidth: CGFloat, position: MenuPosition,
                               preferences p: Preferences) -> RenderSnapshot {
@@ -627,96 +894,133 @@ final class StatusBarLyricView: NSView {
         )
     }
 
-    override func draw(_ dirtyRect: NSRect) {
+    private func ensureFrameContext(size: CGSize, scale: CGFloat) -> CGContext? {
+        let pixelWidth = max(1, Int((size.width * scale).rounded(.up)))
+        let pixelHeight = max(1, Int((size.height * scale).rounded(.up)))
+        if let frameContext,
+           frameContextPixelWidth == pixelWidth,
+           frameContextPixelHeight == pixelHeight,
+           frameContextScale == scale {
+            frameContext.clear(CGRect(origin: .zero, size: size))
+            return frameContext
+        }
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: Self.srgbColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        frameContext = ctx
+        frameContextPixelWidth = pixelWidth
+        frameContextPixelHeight = pixelHeight
+        frameContextScale = scale
+        return ctx
+    }
+
+    private func renderImage(for state: EvaluatedState, appearance: NSAppearance,
+                             size: CGSize, scale: CGFloat) -> CGImage? {
+        guard let ctx = ensureFrameContext(size: size, scale: scale) else { return nil }
         drawCount += 1
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let state: EvaluatedState
-        if let cached = latestState {
-            state = cached
-        } else {
-            let evaluated = evaluate(at: Date())
-            latestState = evaluated
-            state = evaluated
-        }
-        lastDrawnSnapshot = state.snapshot
 
-        let p = state.preferences
-        let boundsRect = bounds
+        var result: CGImage?
+        appearance.performAsCurrentDrawingAppearance {
+            let boundsRect = CGRect(origin: .zero, size: size)
 
-        if !state.showsTrack {
-            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [.labelColor]))
-            if let image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
-                .withSymbolConfiguration(config) {
-                let size = image.size
-                let origin = NSPoint(
-                    x: (boundsRect.width - size.width) / 2 + CGFloat(state.position.x),
-                    y: (boundsRect.height - size.height) / 2 - CGFloat(state.position.y)
-                )
-                image.draw(in: NSRect(origin: origin, size: size))
+            if !state.showsTrack {
+                let prevNSContext = NSGraphicsContext.current
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+                defer { NSGraphicsContext.current = prevNSContext }
+
+                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [.labelColor]))
+                if let image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)?
+                    .withSymbolConfiguration(config) {
+                    let imgSize = image.size
+                    let origin = NSPoint(
+                        x: (boundsRect.width - imgSize.width) / 2 + CGFloat(state.position.x),
+                        y: (boundsRect.height - imgSize.height) / 2 - CGFloat(state.position.y)
+                    )
+                    image.draw(in: NSRect(origin: origin, size: imgSize))
+                }
+                result = ctx.makeImage()
+                return
             }
-            return
-        }
 
-        let unsungExplicit = nsColor(hex: p.menuTextColor)
-        let fillRaw = state.isSongText
-            ? NSColor.labelColor
-            : (nsColor(hex: p.menuFillColor) ?? unsungExplicit ?? NSColor.labelColor)
-        let fillNS = fillRaw.usingColorSpace(.sRGB) ?? NSColor.white
-        let unsungNS: NSColor
-        if let unsungExplicit {
-            unsungNS = unsungExplicit.usingColorSpace(.sRGB) ?? fillNS.withAlphaComponent(Self.dimOpacity)
-        } else {
-            let dim = fillNS.withAlphaComponent(fillNS.alphaComponent * Self.dimOpacity)
-            unsungNS = dim.usingColorSpace(.sRGB) ?? dim
-        }
-
-        let clipX = (boundsRect.width - state.contentWidth) / 2 + CGFloat(state.position.x)
-        let clipRect = CGRect(x: clipX, y: 0, width: state.contentWidth, height: boundsRect.height)
-            .intersection(boundsRect)
-        guard !clipRect.isEmpty else { return }
-
-        if let out = state.outgoing, let progress = state.transitionProgress, p.menuAlignment == .center {
-            let outOffset = marqueeOffset(cycle: out.cycle, age: out.age)
-            let outFade = out.cycle == nil ? 0 : MarqueeMath.trailingFadeWidth(
-                configured: Self.marqueeFadeWidth, contentWidth: out.line.content.width,
-                containerWidth: state.contentWidth, offset: outOffset
-            )
-            drawPreparedLine(
-                out.line, in: ctx, clipRect: clipRect, contentWidth: state.contentWidth,
-                alignment: p.menuAlignment, posY: state.position.y,
-                dx: 0, dy: boundsRect.height * progress, alpha: 1 - progress,
-                hasCycle: out.cycle != nil, marqueeOffset: outOffset, fade: outFade,
-                positionMs: out.positionMs, fillColor: fillNS, unsungColor: unsungNS
-            )
-        }
-
-        if let prepared = state.prepared {
-            let dx: CGFloat
-            let dy: CGFloat
-            let alpha: CGFloat
-            if let progress = state.transitionProgress {
-                dx = p.menuAlignment == .center ? 0 : 14 * (1 - progress)
-                dy = p.menuAlignment == .center ? -14 * (1 - progress) : 0
-                alpha = progress
+            let p = state.preferences
+            let unsungExplicit = nsColor(hex: p.menuTextColor)
+            let fillRaw = state.isSongText
+                ? NSColor.labelColor
+                : (nsColor(hex: p.menuFillColor) ?? unsungExplicit ?? NSColor.labelColor)
+            let fillNS = fillRaw.usingColorSpace(.sRGB) ?? NSColor.white
+            let unsungNS: NSColor
+            if let unsungExplicit {
+                unsungNS = unsungExplicit.usingColorSpace(.sRGB) ?? fillNS.withAlphaComponent(Self.dimOpacity)
             } else {
-                dx = 0
-                dy = 0
-                alpha = 1
+                let dim = fillNS.withAlphaComponent(fillNS.alphaComponent * Self.dimOpacity)
+                unsungNS = dim.usingColorSpace(.sRGB) ?? dim
             }
-            drawPreparedLine(
-                prepared, in: ctx, clipRect: clipRect, contentWidth: state.contentWidth,
-                alignment: p.menuAlignment, posY: state.position.y,
-                dx: dx, dy: dy, alpha: alpha,
-                hasCycle: state.cycle != nil, marqueeOffset: state.offset, fade: state.fade,
-                positionMs: state.positionMs, fillColor: fillNS, unsungColor: unsungNS
-            )
+
+            let clipX = (boundsRect.width - state.contentWidth) / 2 + CGFloat(state.position.x)
+            let clipRect = CGRect(x: clipX, y: 0, width: state.contentWidth, height: boundsRect.height)
+                .intersection(boundsRect)
+            guard !clipRect.isEmpty else {
+                result = ctx.makeImage()
+                return
+            }
+
+            let hasOutgoing = state.outgoing != nil && state.transitionProgress != nil && p.menuAlignment == .center
+            if let out = state.outgoing, let progress = state.transitionProgress, p.menuAlignment == .center {
+                let outOffset = marqueeOffset(cycle: out.cycle, age: out.age)
+                let outFade = out.cycle == nil ? 0 : MarqueeMath.trailingFadeWidth(
+                    configured: Self.marqueeFadeWidth, contentWidth: out.line.content.width,
+                    containerWidth: state.contentWidth, offset: outOffset
+                )
+                drawPreparedLine(
+                    out.line, in: ctx, scale: scale, clipRect: clipRect, contentWidth: state.contentWidth,
+                    alignment: p.menuAlignment, posY: state.position.y,
+                    dx: 0, dy: boundsRect.height * progress, alpha: 1 - progress,
+                    hasCycle: out.cycle != nil, marqueeOffset: outOffset, fade: outFade,
+                    positionMs: out.positionMs, fillColor: fillNS, unsungColor: unsungNS,
+                    needsIsolationLayer: false
+                )
+            }
+
+            if let prepared = state.prepared {
+                let dx: CGFloat
+                let dy: CGFloat
+                let alpha: CGFloat
+                if let progress = state.transitionProgress {
+                    dx = p.menuAlignment == .center ? 0 : 14 * (1 - progress)
+                    dy = p.menuAlignment == .center ? -14 * (1 - progress) : 0
+                    alpha = progress
+                } else {
+                    dx = 0
+                    dy = 0
+                    alpha = 1
+                }
+                drawPreparedLine(
+                    prepared, in: ctx, scale: scale, clipRect: clipRect, contentWidth: state.contentWidth,
+                    alignment: p.menuAlignment, posY: state.position.y,
+                    dx: dx, dy: dy, alpha: alpha,
+                    hasCycle: state.cycle != nil, marqueeOffset: state.offset, fade: state.fade,
+                    positionMs: state.positionMs, fillColor: fillNS, unsungColor: unsungNS,
+                    needsIsolationLayer: hasOutgoing
+                )
+            }
+
+            result = ctx.makeImage()
         }
+        return result
     }
 
     private func drawPreparedLine(
         _ line: PreparedLine,
         in ctx: CGContext,
+        scale: CGFloat,
         clipRect: CGRect,
         contentWidth: CGFloat,
         alignment: AlignmentChoice,
@@ -729,9 +1033,10 @@ final class StatusBarLyricView: NSView {
         fade: CGFloat,
         positionMs: Int?,
         fillColor: NSColor,
-        unsungColor: NSColor
+        unsungColor: NSColor,
+        needsIsolationLayer: Bool
     ) {
-        guard alpha > 0.001 else { return }
+        guard alpha > 0.001, let mask = line.glyphMask(for: scale) else { return }
 
         let textX: CGFloat
         if hasCycle {
@@ -742,11 +1047,13 @@ final class StatusBarLyricView: NSView {
             textX = clipRect.minX + (contentWidth - line.typographicWidth) + dx
         }
         let baselineY = (clipRect.height - line.ascent + line.descent) / 2 - CGFloat(posY) + dy
-
-        ctx.saveGState()
-        defer { ctx.restoreGState() }
-        ctx.clip(to: clipRect)
-        ctx.textMatrix = .identity
+        let pad = PreparedLine.maskPadding
+        let maskDestRect = CGRect(
+            x: textX - pad,
+            y: baselineY - line.descent - pad,
+            width: mask.logicalSize.width,
+            height: mask.logicalSize.height
+        )
 
         let spans = line.wordSpans
         let edge = KaraokeFill.wordEdgeSoftenBand
@@ -766,80 +1073,105 @@ final class StatusBarLyricView: NSView {
             uniformColor = fillColor
         }
 
-        if let uniformColor {
-            if fade <= 0 {
-                let effective = uniformColor.withAlphaComponent(uniformColor.alphaComponent * alpha)
-                ctx.setFillColor(effective.cgColor)
-                ctx.textPosition = CGPoint(x: textX, y: baselineY)
-                CTLineDraw(line.ctLine, ctx)
-                return
-            }
+        let needsLayer = needsIsolationLayer && (fade > 0 || alpha < 1)
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.clip(to: clipRect)
+
+        let effectiveFill = needsLayer ? fillColor : fillColor.withAlphaComponent(fillColor.alphaComponent * alpha)
+        let effectiveUnsung = needsLayer ? unsungColor : unsungColor.withAlphaComponent(unsungColor.alphaComponent * alpha)
+
+        if needsLayer {
             ctx.setAlpha(alpha)
             ctx.beginTransparencyLayer(in: clipRect, auxiliaryInfo: nil)
-            ctx.setFillColor(uniformColor.cgColor)
-            ctx.textPosition = CGPoint(x: textX, y: baselineY)
-            CTLineDraw(line.ctLine, ctx)
-            applyTrailingFade(in: ctx, clipRect: clipRect, fade: fade)
-            ctx.endTransparencyLayer()
-            return
         }
 
-        // 混合逐字填色路径：先以纯黑绘制文字建立 alpha 遮罩，再用 sourceIn 按词区间着色。
-        ctx.setAlpha(alpha)
-        ctx.beginTransparencyLayer(in: clipRect, auxiliaryInfo: nil)
-        ctx.setFillColor(NSColor.black.cgColor)
-        ctx.textPosition = CGPoint(x: textX, y: baselineY)
-        CTLineDraw(line.ctLine, ctx)
+        if let uniformColor {
+            let solid = needsLayer ? uniformColor : uniformColor.withAlphaComponent(uniformColor.alphaComponent * alpha)
+            ctx.saveGState()
+            ctx.clip(to: maskDestRect, mask: mask.image)
+            ctx.setFillColor(solid.cgColor)
+            ctx.fill(clipRect)
+            ctx.restoreGState()
+        } else {
+            ctx.saveGState()
+            ctx.clip(to: maskDestRect, mask: mask.image)
 
-        ctx.setBlendMode(.sourceIn)
-        let activePos = positionMs ?? 0
-        for span in spans {
-            let f = KaraokeFill.fillFraction(for: span.word, atMs: activePos)
-            let left = f - edge
-            let right = f + edge
-            let startX = span.minX == line.lineMinX ? min(span.minX - 4, clipRect.minX - textX) : span.minX
-            let endX = span.maxX == line.lineMaxX ? max(span.maxX + 4, clipRect.maxX - textX) : span.maxX
-            let rect = CGRect(x: textX + startX, y: clipRect.minY, width: max(0, endX - startX), height: clipRect.height)
+            let fillCG = effectiveFill.cgColor
+            let unsungCG = effectiveUnsung.cgColor
+            let activePos = positionMs ?? 0
 
-            if right <= 0 || left >= 1 {
-                ctx.setFillColor((left >= 1 ? fillColor : unsungColor).cgColor)
+            var pendingRect: CGRect?
+            var pendingIsSung = false
+
+            func flushPending() {
+                guard let rect = pendingRect else { return }
+                ctx.setFillColor(pendingIsSung ? fillCG : unsungCG)
                 ctx.fill(rect)
-            } else if span.maxX <= span.minX {
-                ctx.setFillColor((f >= 0.5 ? fillColor : unsungColor).cgColor)
-                ctx.fill(rect)
-            } else {
-                let stops = KaraokeFill.stops(left: left, right: right)
-                var components: [CGFloat] = []
-                var locations: [CGFloat] = []
-                components.reserveCapacity(stops.count * 4)
-                locations.reserveCapacity(stops.count)
-                for stop in stops {
-                    let t = CGFloat(stop.intensity)
-                    components.append(unsungColor.redComponent + (fillColor.redComponent - unsungColor.redComponent) * t)
-                    components.append(unsungColor.greenComponent + (fillColor.greenComponent - unsungColor.greenComponent) * t)
-                    components.append(unsungColor.blueComponent + (fillColor.blueComponent - unsungColor.blueComponent) * t)
-                    components.append(unsungColor.alphaComponent + (fillColor.alphaComponent - unsungColor.alphaComponent) * t)
-                    locations.append(CGFloat(stop.location))
-                }
-                if let gradient = CGGradient(colorSpace: Self.srgbColorSpace, colorComponents: components,
-                                             locations: locations, count: stops.count) {
-                    ctx.saveGState()
-                    ctx.clip(to: rect)
-                    ctx.drawLinearGradient(
-                        gradient,
-                        start: CGPoint(x: textX + span.leadingX, y: 0),
-                        end: CGPoint(x: textX + span.trailingX, y: 0),
-                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-                    )
-                    ctx.restoreGState()
+                pendingRect = nil
+            }
+
+            for span in spans {
+                let f = KaraokeFill.fillFraction(for: span.word, atMs: activePos)
+                let left = f - edge
+                let right = f + edge
+                let startX = span.minX == line.lineMinX ? min(span.minX - 4, clipRect.minX - textX) : span.minX
+                let endX = span.maxX == line.lineMaxX ? max(span.maxX + 4, clipRect.maxX - textX) : span.maxX
+                let rect = CGRect(x: textX + startX, y: clipRect.minY,
+                                  width: max(0, endX - startX), height: clipRect.height)
+
+                if right <= 0 || left >= 1 || span.maxX <= span.minX {
+                    let isSung = (span.maxX <= span.minX) ? (f >= 0.5) : (left >= 1)
+                    if let current = pendingRect,
+                       pendingIsSung == isSung,
+                       abs(rect.minX - current.maxX) < 0.05 || abs(current.minX - rect.maxX) < 0.05 {
+                        let minX = min(current.minX, rect.minX)
+                        let maxX = max(current.maxX, rect.maxX)
+                        pendingRect = CGRect(x: minX, y: clipRect.minY, width: maxX - minX, height: clipRect.height)
+                    } else {
+                        flushPending()
+                        pendingRect = rect
+                        pendingIsSung = isSung
+                    }
+                } else {
+                    flushPending()
+                    let stops = KaraokeFill.stops(left: left, right: right)
+                    var components: [CGFloat] = []
+                    var locations: [CGFloat] = []
+                    components.reserveCapacity(stops.count * 4)
+                    locations.reserveCapacity(stops.count)
+                    for stop in stops {
+                        let t = CGFloat(stop.intensity)
+                        components.append(effectiveUnsung.redComponent + (effectiveFill.redComponent - effectiveUnsung.redComponent) * t)
+                        components.append(effectiveUnsung.greenComponent + (effectiveFill.greenComponent - effectiveUnsung.greenComponent) * t)
+                        components.append(effectiveUnsung.blueComponent + (effectiveFill.blueComponent - effectiveUnsung.blueComponent) * t)
+                        components.append(effectiveUnsung.alphaComponent + (effectiveFill.alphaComponent - effectiveUnsung.alphaComponent) * t)
+                        locations.append(CGFloat(stop.location))
+                    }
+                    if let gradient = CGGradient(colorSpace: Self.srgbColorSpace, colorComponents: components,
+                                                 locations: locations, count: stops.count) {
+                        ctx.saveGState()
+                        ctx.clip(to: rect)
+                        ctx.drawLinearGradient(
+                            gradient,
+                            start: CGPoint(x: textX + span.leadingX, y: 0),
+                            end: CGPoint(x: textX + span.trailingX, y: 0),
+                            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                        )
+                        ctx.restoreGState()
+                    }
                 }
             }
+            flushPending()
+            ctx.restoreGState()
         }
 
         if fade > 0 {
             applyTrailingFade(in: ctx, clipRect: clipRect, fade: fade)
         }
-        ctx.endTransparencyLayer()
+        if needsLayer {
+            ctx.endTransparencyLayer()
+        }
     }
 
     private func applyTrailingFade(in ctx: CGContext, clipRect: CGRect, fade: CGFloat) {
